@@ -28,6 +28,12 @@ jobs:
             libncurses5 cpio lzop xz-utils zlib1g-dev \
             device-tree-compiler python3 curl ca-certificates git
 
+      - name: Setup KernelSU-Next v3.2.0-legacy
+        run: |
+          git clone --depth=1 --branch v3.2.0-legacy https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next
+          ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
+          ls -la drivers/kernelsu/Kconfig
+
       - name: Download toolchains (Clang r383902 + GCC 4.9)
         run: |
           mkdir -p toolchains/clang
@@ -56,8 +62,6 @@ jobs:
           CLANG="$(pwd)/toolchains/clang/bin/clang"
           GCC64="$(pwd)/toolchains/gcc64/bin/aarch64-linux-android-"
           GCC32="$(pwd)/toolchains/gcc32/bin/arm-linux-androideabi-"
-
-          # Ensure toolchains bin is in PATH (for ld, as, objcopy)
           export PATH="$(pwd)/toolchains/clang/bin:$(pwd)/toolchains/gcc64/bin:$(pwd)/toolchains/gcc32/bin:$PATH"
 
           mkdir -p out
@@ -69,6 +73,20 @@ jobs:
             CROSS_COMPILE="$GCC64" \
             CROSS_COMPILE_ARM32="$GCC32" \
             a20s_eur_open_defconfig
+
+          # Ensure SuSFS flags (not in stock v3.2.0-legacy Kconfig) stay disabled
+          scripts/config --file out/.config -d KSU_SUSFS || true
+          make O=out ARCH=arm64 \
+            DTC_EXT="$DTC_BIN" \
+            CONFIG_BUILD_ARM64_DT_OVERLAY=y \
+            CC="$CLANG" \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE="$GCC64" \
+            CROSS_COMPILE_ARM32="$GCC32" \
+            olddefconfig
+
+          echo "=== Verify key configs ==="
+          grep -E "CONFIG_LOCALVERSION=|CONFIG_KSU=|CONFIG_KSU_MANUAL_HOOK=|CONFIG_KSU_SUSFS|CONFIG_CNSS_GENL=|CONFIG_CRYPTO_ZSTD=|CONFIG_ZRAM=|CONFIG_WIREGUARD=|CONFIG_TCP_CONG_BBR=" out/.config || true
 
           make -j$(nproc) O=out ARCH=arm64 \
             DTC_EXT="$DTC_BIN" \
