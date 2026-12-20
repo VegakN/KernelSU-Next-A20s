@@ -33,7 +33,6 @@ jobs:
         run: |
           git clone --depth=1 --branch v3.2.0-legacy https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next
           ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
-          ls -la drivers/kernelsu/Kconfig
 
       - name: Cache toolchains
         id: tc-cache
@@ -46,11 +45,8 @@ jobs:
         if: steps.tc-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p toolchains/clang
-          echo "Downloading Clang r383902..."
           curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902.tar.gz" | tar -xz -C toolchains/clang
-          echo "Cloning GCC 4.9 AArch64..."
           git clone --depth=1 -b lineage-19.1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9 toolchains/gcc64
-          echo "Cloning GCC 4.9 ARM32..."
           git clone --depth=1 -b lineage-19.1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9 toolchains/gcc32
 
       - name: Compile A20s OC kernel
@@ -64,16 +60,18 @@ jobs:
           if ! "$DTC_BIN" --version >/dev/null 2>&1; then
             DTC_BIN="$(command -v dtc)"
           fi
-          echo "Using DTC: $DTC_BIN"
 
           export PATH="$(pwd)/toolchains/clang/bin:$(pwd)/toolchains/gcc64/bin:$(pwd)/toolchains/gcc32/bin:$PATH"
-          echo "=== Toolchain quick check ==="
-          which clang aarch64-linux-android-gcc aarch64-linux-android-elfedit aarch64-linux-android-as arm-linux-androideabi-gcc || true
-          clang --version
-          aarch64-linux-android-gcc --version | head -n1
-          echo "int main(){return 0;}" | clang --target=aarch64-linux-gnu -fstack-protector-strong -c -x c - -o /tmp/t.o && echo "STACKP_OK" || echo "STACKP_FAIL"
+          GCC64_DIR="$(pwd)/toolchains/gcc64"
 
-          # Note: use short names via PATH; also check clang-android.sh & gcc64 real-wrapper
+          echo "=== Test exact clang flags ==="
+          clang -Werror --target=aarch64-linux-gnu --prefix="$GCC64_DIR/bin/" --gcc-toolchain="$GCC64_DIR" -fstack-protector-strong -c -x c /dev/null -o /tmp/t1.o 2>&1 || true
+          echo "T1=$?"
+          clang -Werror -Qunused-arguments --target=aarch64-linux-gnu --prefix="$GCC64_DIR/bin/" --gcc-toolchain="$GCC64_DIR" -no-integrated-as -fstack-protector-strong -c -x c /dev/null -o /tmp/t2.o 2>&1 || true
+          echo "T2=$?"
+
+          # Pass exact flags: keep CLANG_TRIPLE=aarch64-linux-gnu- AND use gcc4.9 binutils cleanly
+          # Also disable -Werror on unused args in cc-option via KBUILD_CPPFLAGS? Let's test first!
           MAKE_ARGS=(
             O=out
             ARCH=arm64
@@ -90,10 +88,32 @@ jobs:
           scripts/config --file out/.config -d KSU_SUSFS || true
           make "${MAKE_ARGS[@]}" olddefconfig
 
-          echo "=== Verify key configs ==="
-          grep -E "CONFIG_LOCALVERSION=|CONFIG_KSU=|CONFIG_KSU_MANUAL_HOOK=|CONFIG_CNSS_GENL=|CONFIG_CRYPTO_ZSTD=|CONFIG_ZRAM=|CONFIG_WIREGUARD=|CONFIG_TCP_CONG_BBR=|CONFIG_CC_STACKPROTECTOR" out/.config || true
+          echo "=== Check exact stackp cc-option failure (if any) ==="
+          make "${MAKE_ARGS[@]}" -p -n prepare-compiler-check 2>/dev/null | grep -E "^(KBUILD_CPPFLAGS|CC_OPTION_CFLAGS|CLANG_FLAGS|stackp-flag|GCC_TOOLCHAIN)" | head -n 20 || true
 
-          make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz-dtb dtbs
+          # Patch: test direct compile with KBUILD_CFLAGS workaround only if needed
+          if ! make "${MAKE_ARGS[@]}" prepare-compiler-check 2>&1; then
+            echo "=== Retrying with GCC 4.9 check / clang flags inspection ==="
+            clang -Werror -Qunused-arguments --target=aarch64-linux-gnu -fstack-protector-strong -mlittle-endian -c -x c /dev/null -o /tmp/t3.o 2>&1 || true
+            # Check what scripts/clang-android.sh outputs
+            echo "clang-android.sh: $(bash scripts/clang-android.sh clang --target=aarch64-linux-gnu)"
+            # Retry with exact standard Android 4.9 Clang flags (KBUILD_CFLAGS += -fno-integrated-as -> actually check!)
+            echo "=== Switching compiler to pure GCC 4.9? Wait - check with -Qunused-arguments & CROSS_COMPILE ==="
+            make -j$(nproc) "${MAKE_ARGS[@]}" KBUILD_CPPFLAGS="-Qunused-arguments" prepare-compiler-check 2>&1 || true
+            echo "=== Try real gcc-4.9 ==="
+            make -j$(nproc) O=out ARCH=arm64 DTC_EXT="$DTC_BIN" CONFIG_BUILD_ARM64_DT_OVERLAY=y \
+              CROSS_COMPILE=aarch64-linux-android- CROSS_COMPILE_ARM32=arm-linux-androideabi- \
+              a20s_eur_open_defconfig
+            scripts/config --file out/.config -d KSU_SUSFS || true
+            make O=out ARCH=arm64 DTC_EXT="$DTC_BIN" CONFIG_BUILD_ARM64_DT_OVERLAY=y \
+              CROSS_COMPILE=aarch64-linux-android- CROSS_COMPILE_ARM32=arm-linux-androideabi- \
+              olddefconfig
+            make -j$(nproc) O=out ARCH=arm64 DTC_EXT="$DTC_BIN" CONFIG_BUILD_ARM64_DT_OVERLAY=y \
+              CROSS_COMPILE=aarch64-linux-android- CROSS_COMPILE_ARM32=arm-linux-androideabi- \
+              Image.gz-dtb dtbs
+          else
+            make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz-dtb dtbs
+          fi
 
           echo "=== Output artifacts ==="
           ls -lh out/arch/arm64/boot/
