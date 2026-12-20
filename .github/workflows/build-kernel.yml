@@ -1,0 +1,101 @@
+name: Build A20s OC Kernel
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - oc-v1
+    paths:
+      - '.github/workflows/build-kernel.yml'
+      - 'arch/arm64/boot/dts/qcom/sdm450-pmi632.dts'
+      - 'drivers/clk/msm/clock-gcc-8953.c'
+      - 'arch/arm64/configs/a20s_eur_open_defconfig'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex build-essential libssl-dev libelf-dev \
+            libncurses5 cpio lzop xz-utils zlib1g-dev \
+            device-tree-compiler python3 curl ca-certificates git
+
+      - name: Download toolchains (Clang r383902 + GCC 4.9)
+        run: |
+          mkdir -p toolchains/clang
+          echo "Downloading Clang r383902..."
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902.tar.gz" | tar -xz -C toolchains/clang
+          echo "Cloning GCC 4.9 AArch64..."
+          git clone --depth=1 -b lineage-19.1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9 toolchains/gcc64
+          echo "Cloning GCC 4.9 ARM32..."
+          git clone --depth=1 -b lineage-19.1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9 toolchains/gcc32
+          toolchains/clang/bin/clang --version
+          toolchains/gcc64/bin/aarch64-linux-android-gcc --version | head -n1
+
+      - name: Compile A20s OC kernel
+        run: |
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export KBUILD_BUILD_USER=VegakN
+          export KBUILD_BUILD_HOST=a20s-oc
+          chmod +x tools/dtc || true
+          DTC_BIN="$(pwd)/tools/dtc"
+          if ! "$DTC_BIN" --version >/dev/null 2>&1; then
+            DTC_BIN="$(command -v dtc)"
+          fi
+          echo "Using DTC: $DTC_BIN"
+
+          CLANG="$(pwd)/toolchains/clang/bin/clang"
+          GCC64="$(pwd)/toolchains/gcc64/bin/aarch64-linux-android-"
+          GCC32="$(pwd)/toolchains/gcc32/bin/arm-linux-androideabi-"
+
+          # Ensure toolchains bin is in PATH (for ld, as, objcopy)
+          export PATH="$(pwd)/toolchains/clang/bin:$(pwd)/toolchains/gcc64/bin:$(pwd)/toolchains/gcc32/bin:$PATH"
+
+          mkdir -p out
+          make O=out ARCH=arm64 \
+            DTC_EXT="$DTC_BIN" \
+            CONFIG_BUILD_ARM64_DT_OVERLAY=y \
+            CC="$CLANG" \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE="$GCC64" \
+            CROSS_COMPILE_ARM32="$GCC32" \
+            a20s_eur_open_defconfig
+
+          make -j$(nproc) O=out ARCH=arm64 \
+            DTC_EXT="$DTC_BIN" \
+            CONFIG_BUILD_ARM64_DT_OVERLAY=y \
+            CC="$CLANG" \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE="$GCC64" \
+            CROSS_COMPILE_ARM32="$GCC32" \
+            Image.gz-dtb dtbs
+
+          echo "=== Output artifacts ==="
+          ls -lh out/arch/arm64/boot/
+          find out/arch/arm64/boot/dts/ -name '*.dtb*' -exec ls -lh {} +
+
+      - name: Package artifacts
+        run: |
+          mkdir -p dist/dtbs
+          cp out/arch/arm64/boot/Image dist/
+          cp out/arch/arm64/boot/Image.gz dist/
+          cp out/arch/arm64/boot/Image.gz-dtb dist/
+          find out/arch/arm64/boot/dts/ -name '*.dtb*' -exec cp {} dist/dtbs/ \;
+          cp out/.config dist/config.txt
+          ls -lh dist/ dist/dtbs/
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: a20s-oc1-kernel
+          path: dist/
+          retention-days: 14
