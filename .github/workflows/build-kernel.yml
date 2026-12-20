@@ -26,7 +26,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             bc bison flex build-essential libssl-dev libelf-dev \
             libncurses5 cpio lzop xz-utils zlib1g-dev \
-            device-tree-compiler python3 curl ca-certificates git
+            device-tree-compiler python3 curl ca-certificates git \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
 
       - name: Setup KernelSU-Next v3.2.0-legacy
         run: |
@@ -34,7 +35,15 @@ jobs:
           ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
           ls -la drivers/kernelsu/Kconfig
 
+      - name: Cache toolchains
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: toolchains
+          key: a20s-tc-r383902-gcc49-v1
+
       - name: Download toolchains (Clang r383902 + GCC 4.9)
+        if: steps.tc-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p toolchains/clang
           echo "Downloading Clang r383902..."
@@ -43,8 +52,6 @@ jobs:
           git clone --depth=1 -b lineage-19.1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9 toolchains/gcc64
           echo "Cloning GCC 4.9 ARM32..."
           git clone --depth=1 -b lineage-19.1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9 toolchains/gcc32
-          toolchains/clang/bin/clang --version
-          toolchains/gcc64/bin/aarch64-linux-android-gcc --version | head -n1
 
       - name: Compile A20s OC kernel
         run: |
@@ -59,43 +66,34 @@ jobs:
           fi
           echo "Using DTC: $DTC_BIN"
 
-          CLANG="$(pwd)/toolchains/clang/bin/clang"
-          GCC64="$(pwd)/toolchains/gcc64/bin/aarch64-linux-android-"
-          GCC32="$(pwd)/toolchains/gcc32/bin/arm-linux-androideabi-"
           export PATH="$(pwd)/toolchains/clang/bin:$(pwd)/toolchains/gcc64/bin:$(pwd)/toolchains/gcc32/bin:$PATH"
+          echo "=== Toolchain quick check ==="
+          which clang aarch64-linux-android-gcc aarch64-linux-android-elfedit aarch64-linux-android-as arm-linux-androideabi-gcc || true
+          clang --version
+          aarch64-linux-android-gcc --version | head -n1
+          echo "int main(){return 0;}" | clang --target=aarch64-linux-gnu -fstack-protector-strong -c -x c - -o /tmp/t.o && echo "STACKP_OK" || echo "STACKP_FAIL"
+
+          # Note: use short names via PATH; also check clang-android.sh & gcc64 real-wrapper
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            DTC_EXT="$DTC_BIN"
+            CONFIG_BUILD_ARM64_DT_OVERLAY=y
+            CC=clang
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-android-
+            CROSS_COMPILE_ARM32=arm-linux-androideabi-
+          )
 
           mkdir -p out
-          make O=out ARCH=arm64 \
-            DTC_EXT="$DTC_BIN" \
-            CONFIG_BUILD_ARM64_DT_OVERLAY=y \
-            CC="$CLANG" \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE="$GCC64" \
-            CROSS_COMPILE_ARM32="$GCC32" \
-            a20s_eur_open_defconfig
-
-          # Ensure SuSFS flags (not in stock v3.2.0-legacy Kconfig) stay disabled
+          make "${MAKE_ARGS[@]}" a20s_eur_open_defconfig
           scripts/config --file out/.config -d KSU_SUSFS || true
-          make O=out ARCH=arm64 \
-            DTC_EXT="$DTC_BIN" \
-            CONFIG_BUILD_ARM64_DT_OVERLAY=y \
-            CC="$CLANG" \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE="$GCC64" \
-            CROSS_COMPILE_ARM32="$GCC32" \
-            olddefconfig
+          make "${MAKE_ARGS[@]}" olddefconfig
 
           echo "=== Verify key configs ==="
-          grep -E "CONFIG_LOCALVERSION=|CONFIG_KSU=|CONFIG_KSU_MANUAL_HOOK=|CONFIG_KSU_SUSFS|CONFIG_CNSS_GENL=|CONFIG_CRYPTO_ZSTD=|CONFIG_ZRAM=|CONFIG_WIREGUARD=|CONFIG_TCP_CONG_BBR=" out/.config || true
+          grep -E "CONFIG_LOCALVERSION=|CONFIG_KSU=|CONFIG_KSU_MANUAL_HOOK=|CONFIG_CNSS_GENL=|CONFIG_CRYPTO_ZSTD=|CONFIG_ZRAM=|CONFIG_WIREGUARD=|CONFIG_TCP_CONG_BBR=|CONFIG_CC_STACKPROTECTOR" out/.config || true
 
-          make -j$(nproc) O=out ARCH=arm64 \
-            DTC_EXT="$DTC_BIN" \
-            CONFIG_BUILD_ARM64_DT_OVERLAY=y \
-            CC="$CLANG" \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE="$GCC64" \
-            CROSS_COMPILE_ARM32="$GCC32" \
-            Image.gz-dtb dtbs
+          make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz-dtb dtbs
 
           echo "=== Output artifacts ==="
           ls -lh out/arch/arm64/boot/
