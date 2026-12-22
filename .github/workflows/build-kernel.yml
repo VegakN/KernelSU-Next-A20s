@@ -6,6 +6,7 @@ on:
     branches:
       - oc-v1
       - oc-v2
+      - oc-v3
     paths:
       - '.github/workflows/build-kernel.yml'
       - 'arch/arm64/boot/dts/qcom/sdm450-pmi632.dts'
@@ -99,6 +100,6 @@ jobs:
       - name: Upload kernel artifact
         uses: actions/upload-artifact@v4
         with:
-          name: a20s-oc2-kernel
+          name: a20s-oc3-kernel
           path: dist/
           retention-days: 14
